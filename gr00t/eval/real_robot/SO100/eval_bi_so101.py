@@ -314,6 +314,10 @@ class EvalConfig:
     policy_host: str = "localhost"
     policy_port: int = 5555
     action_horizon: int = 8
+    # Control-loop rate (Hz): each executed action step is held ~1/control_hz s
+    # before the next command is sent. Lower = more dwell per command (can reduce
+    # shaking) but slower task execution.
+    control_hz: float = 25.0
     lang_instruction: str = "Use both arms to pick and place."
     play_sounds: bool = False
     timeout: int = 0  # 0 means run until interrupted
@@ -386,6 +390,8 @@ def eval(cfg: EvalConfig):
 
     start_t = time.time()
     chunk_idx = 0
+    step_period = 1.0 / cfg.control_hz
+    logging.info("Control loop rate: %.1f Hz (%.1f ms/step)", cfg.control_hz, 1e3 * step_period)
     try:
         while True:
             if cfg.timeout > 0 and (time.time() - start_t) >= cfg.timeout:
@@ -404,8 +410,8 @@ def eval(cfg: EvalConfig):
                 # send_action returns the goal actually sent (post max_relative_target clip).
                 sent = robot.send_action(action_dict)
                 toc = time.time()
-                if toc - tic < 1.0 / 30:
-                    time.sleep(1.0 / 30 - (toc - tic))
+                if toc - tic < step_period:
+                    time.sleep(step_period - (toc - tic))
 
                 # +1 read/step (per arm): sample where the joints actually got to
                 # after the command's dwell, so target vs actual is captured at
