@@ -34,7 +34,7 @@ for real-world policy debugging and demos.
 # Imports
 # =============================================================================
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import logging
 from pprint import pformat
 import time
@@ -55,6 +55,8 @@ from lerobot.robots import (  # noqa: F401
 )
 from lerobot.utils.utils import init_logging, log_say
 import numpy as np
+
+from step_logger import StepLogger, read_actual_positions
 
 
 def recursive_add_extra_dim(obs: Dict) -> Dict:
@@ -90,7 +92,12 @@ class So100Adapter:
         • Decoding model action chunks into real robot actions
     """
 
-    def __init__(self, policy_client: PolicyClient):
+    def __init__(
+        self,
+        policy_client: PolicyClient,
+        camera_keys: List[str],
+        wrist_roll_offset: float = 0.0,
+    ):
         self.policy = policy_client
 
         # SO100 joint ordering used for BOTH training + robot execution
@@ -103,7 +110,18 @@ class So100Adapter:
             "gripper.pos",
         ]
 
-        self.camera_keys = ["front", "wrist"]
+        # Video keys sent to the policy. These MUST match the names the model was
+        # trained on (e.g. "top", "wrist") AND the keys in --robot.cameras.
+        self.camera_keys = list(camera_keys)
+
+        # wrist_roll is the only joint calibrated to the full 0-4095 range, so its
+        # zero is set purely by homing. If the robot's wrist_roll homing differs
+        # from data-collection time, the value the policy sees is shifted by a
+        # constant Δ (in normalized [-100,100] units; ~50 == 90deg), which makes
+        # the policy drive wrist_roll to an extreme. We cancel it symmetrically:
+        # add Δ to the observed state, subtract Δ from the commanded action.
+        self.wrist_roll_offset = wrist_roll_offset
+        self.wrist_roll_idx = self.robot_state_keys.index("wrist_roll.pos")
 
     # -------------------------------------------------------------------------
     # Observation → Model Input
@@ -115,10 +133,27 @@ class So100Adapter:
         model_obs = {}
 
         # (1) Cameras
+        missing = [k for k in self.camera_keys if k not in obs]
+        if missing:
+            raise KeyError(
+                f"Missing camera observations for keys: {missing}. "
+                f"Available observation keys: {sorted(obs.keys())}. "
+                "Make sure --robot.cameras uses these names and they match the "
+                "video keys the model was trained on."
+            )
         model_obs["video"] = {k: obs[k] for k in self.camera_keys}
+        logging.info("Video keys sent to policy: %s", list(model_obs["video"].keys()))
 
         # (2) Arm + gripper state
         state = np.array([obs[k] for k in self.robot_state_keys], dtype=np.float32)
+        # DEBUG: raw observed (normalized) state per joint, before offset.
+        logging.info(
+            "Observed state (raw): %s",
+            {k: round(float(v), 2) for k, v in zip(self.robot_state_keys, state)},
+        )
+        # Shift wrist_roll into the training frame before the policy sees it.
+        state[self.wrist_roll_idx] += self.wrist_roll_offset
+
         model_obs["state"] = {
             "single_arm": state[:5],  # (5,)
             "gripper": state[5:6],  # (1,)
@@ -150,7 +185,9 @@ class So100Adapter:
         single_arm = chunk["single_arm"][0][t]  # (5,)
         gripper = chunk["gripper"][0][t]  # (1,)
 
-        full = np.concatenate([single_arm, gripper], axis=0)  # (6,)
+        full = np.concatenate([single_arm, gripper], axis=0).astype(np.float32)  # (6,)
+        # Convert the policy's wrist_roll target back into the robot frame.
+        full[self.wrist_roll_idx] -= self.wrist_roll_offset
 
         return {joint_name: float(full[i]) for i, joint_name in enumerate(self.robot_state_keys)}
 
@@ -187,6 +224,22 @@ class EvalConfig:
     play_sounds: bool = False
     timeout: int = 60
 
+    # Video keys sent to the policy. If empty, the robot's configured camera
+    # names (--robot.cameras keys) are used. These must match the model's
+    # trained video keys (e.g. "top wrist").
+    camera_keys: List[str] = field(default_factory=list)
+
+    # Constant offset (normalized [-100,100] units; ~50 == 90deg) added to the
+    # observed wrist_roll before the policy and subtracted from its action, to
+    # correct a wrist_roll homing mismatch vs data-collection. 0 disables it.
+    wrist_roll_offset: float = 0.0
+
+    # If set, buffer per-step target/actual telemetry in RAM and write a single
+    # CSV here at the end of the run. Enables one extra Present_Position read per
+    # executed step (the +1 read/step), which slightly slows the loop. Name the
+    # file by the knob config (e.g. ah16_p12.csv) to compare runs offline.
+    log_csv: str = ""
+
 
 # =============================================================================
 # Main Eval Loop
@@ -213,7 +266,16 @@ def eval(cfg: EvalConfig):
     # 2. Initialize Policy Wrapper + Client
     # -------------------------------------------------------------------------
     policy_client = PolicyClient(host=cfg.policy_host, port=cfg.policy_port)
-    policy = So100Adapter(policy_client)
+    # Prefer the robot's configured camera names (deterministic) over inferring
+    # them, so a cold first frame can't silently drop a camera from the set.
+    camera_keys = cfg.camera_keys or list(cfg.robot.cameras.keys())
+    logging.info("Using camera keys: %s", camera_keys)
+    logging.info("wrist_roll_offset: %s", cfg.wrist_roll_offset)
+    policy = So100Adapter(
+        policy_client,
+        camera_keys=camera_keys,
+        wrist_roll_offset=cfg.wrist_roll_offset,
+    )
 
     log_say(
         f'Policy ready with instruction: "{cfg.lang_instruction}"',
@@ -221,42 +283,71 @@ def eval(cfg: EvalConfig):
         blocking=True,
     )
 
+    step_logger = StepLogger(cfg.log_csv, joint_keys=policy.robot_state_keys)
+    if step_logger.enabled:
+        logging.info("Logging per-step target/actual telemetry to %s", cfg.log_csv)
+
     # -------------------------------------------------------------------------
     # 3. Main real-time control loop
     # -------------------------------------------------------------------------
-    while True:
-        obs = robot.get_observation()
-        obs["lang"] = cfg.lang_instruction  # insert language
+    chunk_idx = 0
+    try:
+        while True:
+            obs = robot.get_observation()
+            obs["lang"] = cfg.lang_instruction  # insert language
 
-        # obs = {
-        #     "front": np.zeros((480, 640, 3), dtype=np.uint8),
-        #     "wrist": np.zeros((480, 640, 3), dtype=np.uint8),
-        #     "shoulder_pan.pos": 0.0,
-        #     "shoulder_lift.pos": 0.0,
-        #     "elbow_flex.pos": 0.0,
-        #     "wrist_flex.pos": 0.0,
-        #     "wrist_roll.pos": 0.0,
-        #     "gripper.pos": 0.0,
-        #     "lang": cfg.lang_instruction,
-        # }
-
-        actions = policy.get_action(obs)
-
-        for i, action_dict in enumerate(actions[: cfg.action_horizon]):
-            tic = time.time()
-            print(f"action[{i}]: {action_dict}")
-            # action_dict = {
-            #     "shoulder_pan.pos":    5.038022994995117,
-            #     "shoulder_lift.pos":  17.09104347229004,
-            #     "elbow_flex.pos":    -18.519847869873047,
-            #     "wrist_flex.pos":     86.86847686767578,
-            #     "wrist_roll.pos":      1.0669738054275513,
-            #     "gripper.pos":        36.83877944946289,
+            # obs = {
+            #     "front": np.zeros((480, 640, 3), dtype=np.uint8),
+            #     "wrist": np.zeros((480, 640, 3), dtype=np.uint8),
+            #     "shoulder_pan.pos": 0.0,
+            #     "shoulder_lift.pos": 0.0,
+            #     "elbow_flex.pos": 0.0,
+            #     "wrist_flex.pos": 0.0,
+            #     "wrist_roll.pos": 0.0,
+            #     "gripper.pos": 0.0,
+            #     "lang": cfg.lang_instruction,
             # }
-            robot.send_action(action_dict)
-            toc = time.time()
-            if toc - tic < 1.0 / 30:
-                time.sleep(1.0 / 30 - (toc - tic))
+
+            actions = policy.get_action(obs)
+
+            for i, action_dict in enumerate(actions[: cfg.action_horizon]):
+                tic = time.time()
+                print(f"action[{i}]: {action_dict}")
+                # action_dict = {
+                #     "shoulder_pan.pos":    5.038022994995117,
+                #     "shoulder_lift.pos":  17.09104347229004,
+                #     "elbow_flex.pos":    -18.519847869873047,
+                #     "wrist_flex.pos":     86.86847686767578,
+                #     "wrist_roll.pos":      1.0669738054275513,
+                #     "gripper.pos":        36.83877944946289,
+                # }
+                # send_action returns the goal actually sent (post max_relative_target clip).
+                sent = robot.send_action(action_dict)
+                toc = time.time()
+                if toc - tic < 1.0 / 30:
+                    time.sleep(1.0 / 30 - (toc - tic))
+
+                # +1 read/step: sample where the joints actually got to after the
+                # command's dwell, so target vs actual is captured at step rate.
+                if step_logger.enabled:
+                    actual = read_actual_positions(robot.bus)
+                    step_logger.log_step(
+                        wall_t=time.time(),
+                        chunk_idx=chunk_idx,
+                        step_idx=i,
+                        step_dt=time.time() - tic,
+                        target_raw=action_dict,
+                        target_sent=sent,
+                        actual=actual,
+                    )
+
+            chunk_idx += 1
+    except KeyboardInterrupt:
+        logging.info("Interrupted by user.")
+    finally:
+        step_logger.write()
+        robot.disconnect()
+        logging.info("Robot disconnected.")
 
 
 if __name__ == "__main__":
