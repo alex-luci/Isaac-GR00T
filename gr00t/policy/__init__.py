@@ -13,8 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .gr00t_policy import Gr00tPolicy
+from typing import TYPE_CHECKING
+
 from .policy import BasePolicy, PolicyWrapper
+
+
+if TYPE_CHECKING:
+    from .gr00t_policy import Gr00tPolicy
 
 
 __all__ = [
@@ -22,3 +27,13 @@ __all__ = [
     "Gr00tPolicy",
     "PolicyWrapper",
 ]
+
+
+def __getattr__(name: str):
+    # Lazily import Gr00tPolicy so client-only consumers (e.g. PolicyClient on
+    # the robot) don't need the full model stack (transformers, torch, ...).
+    if name == "Gr00tPolicy":
+        from .gr00t_policy import Gr00tPolicy
+
+        return Gr00tPolicy
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -17,3 +17,6 @@ dependencies = [
 ]
 
 # Please also manually install `uv pip install --no-deps -e ../../../../`
+
+[tool.setuptools]
+py-modules = ["eval_so100", "eval_bi_so101"]
