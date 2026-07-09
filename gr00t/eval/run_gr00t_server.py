@@ -68,6 +68,18 @@ class ServerConfig:
     use_sim_policy_wrapper: bool = False
     """Whether to use the sim policy wrapper"""
 
+    rtc_overlap_steps: int = 0
+    """Enable Real-Time Chunking with this many overlapped steps. 0 disables RTC."""
+
+    rtc_frozen_steps: int = 0
+    """Number of overlapped RTC steps to keep fixed from the previous chunk."""
+
+    rtc_ramp_rate: float = 3.0
+    """Exponential ramp rate used to blend unfrozen overlapped RTC steps."""
+
+    rtc_action_horizon: int | None = None
+    """Previous chunk horizon used for RTC slicing. Defaults to the model output horizon."""
+
 
 def main(config: ServerConfig):
     config.embodiment_tag = EmbodimentTag.resolve(config.embodiment_tag)
@@ -77,17 +89,44 @@ def main(config: ServerConfig):
     print(f"  Device: {config.device}")
     print(f"  Host: {config.host}")
     print(f"  Port: {config.port}")
+    if config.rtc_overlap_steps > 0:
+        print(
+            "  RTC: "
+            f"overlap={config.rtc_overlap_steps}, "
+            f"frozen={config.rtc_frozen_steps}, "
+            f"ramp_rate={config.rtc_ramp_rate}, "
+            f"action_horizon={config.rtc_action_horizon or 'model'}"
+        )
 
     # Create and start the server
     if config.model_path is not None:
         # check if the model path exists
         if config.model_path.startswith("/") and not os.path.exists(config.model_path):
             raise FileNotFoundError(f"Model path {config.model_path} does not exist")
+        default_options = None
+        if config.rtc_overlap_steps > 0:
+            if config.rtc_frozen_steps < 0:
+                raise ValueError("--rtc-frozen-steps must be non-negative")
+            if config.rtc_frozen_steps > config.rtc_overlap_steps:
+                raise ValueError("--rtc-frozen-steps must be <= --rtc-overlap-steps")
+            if config.rtc_ramp_rate <= 0:
+                raise ValueError("--rtc-ramp-rate must be positive")
+            default_options = {
+                "rtc_overlap_steps": config.rtc_overlap_steps,
+                "rtc_frozen_steps": config.rtc_frozen_steps,
+                "rtc_ramp_rate": config.rtc_ramp_rate,
+            }
+            if config.rtc_action_horizon is not None:
+                if config.rtc_action_horizon <= 0:
+                    raise ValueError("--rtc-action-horizon must be positive")
+                default_options["action_horizon"] = config.rtc_action_horizon
+
         policy = Gr00tPolicy(
             embodiment_tag=config.embodiment_tag,
             model_path=config.model_path,
             device=config.device,
             strict=config.strict,
+            default_options=default_options,
         )
     elif config.dataset_path is not None:
         if config.execution_horizon is None:

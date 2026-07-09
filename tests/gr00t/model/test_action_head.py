@@ -150,6 +150,27 @@ class TestActionHeadGetAction:
         )
         assert out["action_pred"].shape[0] == 1
 
+    def test_get_action_rtc_uses_previous_chunk_tail(self, action_head):
+        head, config = action_head
+        action_input = _make_action_input(config, batch_size=1)
+        options = {
+            "action_horizon": config.action_horizon,
+            "rtc_overlap_steps": 2,
+            "rtc_frozen_steps": 1,
+            "rtc_ramp_rate": 3.0,
+        }
+
+        out = head.get_action(
+            _make_backbone_output(config, batch_size=1),
+            action_input,
+            options,
+        )
+
+        torch.testing.assert_close(
+            out["action_pred"][:, 0],
+            action_input["action"][:, config.action_horizon - options["rtc_overlap_steps"]],
+        )
+
 
 class TestActionHeadEncodeFeatures:
     """Test feature encoding helper."""

@@ -34,6 +34,9 @@ from gr00t.data.types import MessageType, ModalityConfig, VLAStepData
 from .policy import BasePolicy, PolicyWrapper
 
 
+RTC_OPTION_KEYS = ("rtc_overlap_steps", "rtc_frozen_steps", "rtc_ramp_rate")
+
+
 def _rec_to_dtype(x: Any, dtype: torch.dtype) -> Any:
     """Recursively convert all floating point tensors in a nested structure to the given dtype.
 
@@ -78,6 +81,7 @@ class Gr00tPolicy(BasePolicy):
         *,
         device: int | str,
         strict: bool = True,
+        default_options: dict[str, Any] | None = None,
     ):
         """Initialize the Gr00t Policy.
 
@@ -87,6 +91,7 @@ class Gr00tPolicy(BasePolicy):
             model_path: Path to the pretrained model checkpoint directory
             device: Device to run the model on (e.g., 'cuda:0', 0, 'cpu')
             strict: Whether to enforce strict input validation (default: True)
+            default_options: Optional get_action options applied to every request.
         """
         # Import this to register all models.
         import gr00t.model  # noqa: F401
@@ -155,6 +160,8 @@ class Gr00tPolicy(BasePolicy):
             if k != "rl_info"
         }
         self.collate_fn = self.processor.collator
+        self.default_options = default_options or {}
+        self._previous_normalized_action: torch.Tensor | None = None
 
         # Extract and validate language configuration
         # Some embodiments (e.g. OXE_DROID) define multiple language keys for
@@ -164,6 +171,71 @@ class Gr00tPolicy(BasePolicy):
         assert len(language_keys) >= 1, "At least one language key is required"
         assert len(language_delta_indices) == 1, "Only one language delta index is supported"
         self.language_key = language_keys[0]
+
+    def _merge_get_action_options(self, options: dict[str, Any] | None) -> dict[str, Any]:
+        merged = dict(self.default_options)
+        if options is not None:
+            merged.update(options)
+        return merged
+
+    def _build_rtc_options(
+        self,
+        options: dict[str, Any],
+        model_inputs: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Return validated model RTC options and a skip reason, if RTC is unavailable."""
+        if not all(key in options for key in RTC_OPTION_KEYS):
+            return None, None
+
+        rtc_overlap_steps = int(options["rtc_overlap_steps"])
+        rtc_frozen_steps = int(options["rtc_frozen_steps"])
+        rtc_ramp_rate = float(options["rtc_ramp_rate"])
+
+        if rtc_overlap_steps <= 0:
+            return None, None
+        if rtc_frozen_steps < 0:
+            raise ValueError(f"rtc_frozen_steps must be non-negative; got {rtc_frozen_steps}.")
+        if rtc_frozen_steps > rtc_overlap_steps:
+            raise ValueError(
+                "rtc_frozen_steps must be <= rtc_overlap_steps; "
+                f"got {rtc_frozen_steps} > {rtc_overlap_steps}."
+            )
+        if rtc_ramp_rate <= 0:
+            raise ValueError(f"rtc_ramp_rate must be positive; got {rtc_ramp_rate}.")
+
+        previous_action = self._previous_normalized_action
+        if previous_action is None:
+            return None, "no_previous_action"
+
+        state = model_inputs.get("state")
+        if isinstance(state, torch.Tensor) and state.shape[0] != previous_action.shape[0]:
+            return None, "batch_size_changed"
+
+        default_action_horizon = len(self.modality_configs["action"].delta_indices)
+        action_horizon = int(options.get("action_horizon", default_action_horizon))
+        if action_horizon <= 0:
+            raise ValueError(f"action_horizon must be positive; got {action_horizon}.")
+        if action_horizon > previous_action.shape[1]:
+            raise ValueError(
+                "action_horizon cannot exceed cached action length; "
+                f"got {action_horizon} > {previous_action.shape[1]}."
+            )
+        if rtc_overlap_steps > action_horizon:
+            raise ValueError(
+                "rtc_overlap_steps must be <= action_horizon; "
+                f"got {rtc_overlap_steps} > {action_horizon}."
+            )
+
+        model_inputs["action"] = previous_action
+        return (
+            {
+                "action_horizon": action_horizon,
+                "rtc_overlap_steps": rtc_overlap_steps,
+                "rtc_frozen_steps": rtc_frozen_steps,
+                "rtc_ramp_rate": rtc_ramp_rate,
+            },
+            None,
+        )
 
     def _unbatch_observation(self, value: dict[str, Any]) -> list[dict[str, Any]]:
         """Unbatch a batched observation into a list of single observations.
@@ -382,7 +454,10 @@ class Gr00tPolicy(BasePolicy):
 
         Args:
             observation: Batched observation dictionary
-            options: Optional parameters (currently unused)
+            options: Optional parameters. RTC is enabled when rtc_overlap_steps,
+                rtc_frozen_steps, and rtc_ramp_rate are provided. The policy will
+                inpaint the next chunk from the previously predicted normalized
+                action chunk.
 
         Returns:
             Tuple of (actions_dict, info_dict)
@@ -402,11 +477,17 @@ class Gr00tPolicy(BasePolicy):
         # Step 3: Collate processed inputs into a single batch for model
         collated_inputs = self.collate_fn(processed_inputs)
         collated_inputs = _rec_to_dtype(collated_inputs, dtype=torch.bfloat16)
+        model_inputs = collated_inputs["inputs"] if "inputs" in collated_inputs else collated_inputs
+        get_action_options = self._merge_get_action_options(options)
+        if get_action_options.pop("reset_rtc", False):
+            self._previous_normalized_action = None
+        model_options, rtc_skip_reason = self._build_rtc_options(get_action_options, model_inputs)
 
         # Step 4: Run model inference to predict actions
         with torch.inference_mode():
-            model_pred = self.model.get_action(**collated_inputs)
+            model_pred = self.model.get_action(inputs=model_inputs, options=model_options)
         normalized_action = model_pred["action_pred"].float()
+        self._previous_normalized_action = normalized_action.detach()
 
         # Step 5: Decode actions from normalized space back to physical units
         batched_states = {}
@@ -420,7 +501,12 @@ class Gr00tPolicy(BasePolicy):
         casted_action = {
             key: value.astype(np.float32) for key, value in unnormalized_action.items()
         }
-        return casted_action, {}
+        info = {}
+        if model_options is not None:
+            info["rtc"] = {"applied": True, **model_options}
+        elif rtc_skip_reason is not None:
+            info["rtc"] = {"applied": False, "reason": rtc_skip_reason}
+        return casted_action, info
 
     def check_action(self, action: dict[str, Any]) -> None:
         """Validate that the action has the correct structure and types.
@@ -479,6 +565,7 @@ class Gr00tPolicy(BasePolicy):
         Returns:
             Dictionary containing the info after resetting the policy
         """
+        self._previous_normalized_action = None
         return {}
 
 

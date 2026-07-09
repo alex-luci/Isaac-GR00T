@@ -86,6 +86,25 @@ def policy():
         )
 
     mock_processor.process_observation = MagicMock(side_effect=fake_process_observation)
+    mock_processor.side_effect = lambda messages: {"processed": True}
+
+    def fake_collator(processed_inputs):
+        batch_size = len(processed_inputs)
+        return BatchFeature(
+            data={
+                "inputs": {
+                    "state": torch.randn(batch_size, 1, 128),
+                    "action_mask": torch.ones(batch_size, 16, 128),
+                    "embodiment_id": torch.zeros(batch_size, dtype=torch.long),
+                    "input_ids": torch.ones(batch_size, 10, dtype=torch.long),
+                    "attention_mask": torch.ones(batch_size, 10, dtype=torch.long),
+                    "pixel_values": torch.randn(batch_size, 3, 256, 256),
+                    "image_grid_thw": torch.tensor([[1, 16, 16]] * batch_size),
+                }
+            }
+        )
+
+    mock_processor.collator = MagicMock(side_effect=fake_collator)
 
     def fake_decode_action(action, embodiment_tag, state=None):
         return {k: np.zeros((1, 16, 1), dtype=np.float32) for k in ACTION_KEYS}
@@ -168,3 +187,48 @@ class TestGr00tPolicyGetAction:
         action, info = policy.get_action(obs)
         assert isinstance(action, dict)
         assert isinstance(info, dict)
+
+    def test_get_action_applies_rtc_after_first_chunk(self, policy):
+        obs = _make_observation()
+        options = {
+            "rtc_overlap_steps": 2,
+            "rtc_frozen_steps": 1,
+            "rtc_ramp_rate": 3.0,
+        }
+
+        _, first_info = policy.get_action(obs, options)
+        assert first_info["rtc"] == {"applied": False, "reason": "no_previous_action"}
+        assert policy.model.get_action.call_args.kwargs["options"] is None
+
+        _, second_info = policy.get_action(obs, options)
+        assert second_info["rtc"] == {
+            "applied": True,
+            "action_horizon": 16,
+            "rtc_overlap_steps": 2,
+            "rtc_frozen_steps": 1,
+            "rtc_ramp_rate": 3.0,
+        }
+        model_call = policy.model.get_action.call_args.kwargs
+        assert model_call["options"] == {
+            "action_horizon": 16,
+            "rtc_overlap_steps": 2,
+            "rtc_frozen_steps": 1,
+            "rtc_ramp_rate": 3.0,
+        }
+        assert model_call["inputs"]["action"].shape == (1, 16, 7)
+
+    def test_reset_clears_rtc_cache(self, policy):
+        obs = _make_observation()
+        options = {
+            "rtc_overlap_steps": 2,
+            "rtc_frozen_steps": 1,
+            "rtc_ramp_rate": 3.0,
+        }
+
+        policy.get_action(obs, options)
+        policy.get_action(obs, options)
+        assert policy.model.get_action.call_args.kwargs["options"] is not None
+
+        policy.reset()
+        _, info = policy.get_action(obs, options)
+        assert info["rtc"] == {"applied": False, "reason": "no_previous_action"}

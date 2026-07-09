@@ -55,7 +55,6 @@ from lerobot.robots import (  # noqa: F401
 )
 from lerobot.utils.utils import init_logging, log_say
 import numpy as np
-
 from step_logger import StepLogger, read_actual_positions
 
 
@@ -97,8 +96,10 @@ class So100Adapter:
         policy_client: PolicyClient,
         camera_keys: List[str],
         wrist_roll_offset: float = 0.0,
+        rtc_options: dict[str, Any] | None = None,
     ):
         self.policy = policy_client
+        self.rtc_options = rtc_options
 
         # SO100 joint ordering used for BOTH training + robot execution
         self.robot_state_keys = [
@@ -196,7 +197,7 @@ class So100Adapter:
         Returns a list of robot motor commands (one per model timestep).
         """
         model_input = self.obs_to_policy_inputs(obs)
-        action_chunk, info = self.policy.get_action(model_input)
+        action_chunk, info = self.policy.get_action(model_input, self.rtc_options)
 
         # Determine horizon
         any_key = next(iter(action_chunk.keys()))
@@ -240,6 +241,18 @@ class EvalConfig:
     # file by the knob config (e.g. ah16_p12.csv) to compare runs offline.
     log_csv: str = ""
 
+    rtc_overlap_steps: int = 0
+    """Enable Real-Time Chunking with this many overlapped steps. 0 disables RTC."""
+
+    rtc_frozen_steps: int = 0
+    """Number of overlapped RTC steps to keep fixed from the previous chunk."""
+
+    rtc_ramp_rate: float = 3.0
+    """Exponential ramp rate used to blend unfrozen overlapped RTC steps."""
+
+    rtc_action_horizon: int | None = None
+    """Previous chunk horizon used for RTC slicing. Defaults to the model output horizon."""
+
 
 # =============================================================================
 # Main Eval Loop
@@ -271,10 +284,21 @@ def eval(cfg: EvalConfig):
     camera_keys = cfg.camera_keys or list(cfg.robot.cameras.keys())
     logging.info("Using camera keys: %s", camera_keys)
     logging.info("wrist_roll_offset: %s", cfg.wrist_roll_offset)
+    rtc_options = None
+    if cfg.rtc_overlap_steps > 0:
+        rtc_options = {
+            "rtc_overlap_steps": cfg.rtc_overlap_steps,
+            "rtc_frozen_steps": cfg.rtc_frozen_steps,
+            "rtc_ramp_rate": cfg.rtc_ramp_rate,
+        }
+        if cfg.rtc_action_horizon is not None:
+            rtc_options["action_horizon"] = cfg.rtc_action_horizon
+        logging.info("RTC options: %s", rtc_options)
     policy = So100Adapter(
         policy_client,
         camera_keys=camera_keys,
         wrist_roll_offset=cfg.wrist_roll_offset,
+        rtc_options=rtc_options,
     )
 
     log_say(

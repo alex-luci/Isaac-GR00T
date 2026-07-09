@@ -9,8 +9,8 @@ LeRobot releases include `bi_so100_follower` but not a SO101 equivalent.
 """
 
 from dataclasses import asdict, dataclass, field
-import logging
 from functools import cached_property
+import logging
 from pprint import pformat
 import time
 from typing import Any, Dict, List
@@ -20,13 +20,18 @@ from gr00t.policy.server_client import PolicyClient
 from lerobot.cameras import CameraConfig
 from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig  # noqa: F401
 from lerobot.cameras.utils import make_cameras_from_configs
-from lerobot.robots import Robot, RobotConfig, koch_follower, so100_follower, so101_follower  # noqa: F401
+from lerobot.robots import (  # noqa: F401
+    Robot,
+    RobotConfig,
+    koch_follower,
+    so100_follower,
+    so101_follower,
+)
 from lerobot.robots.so101_follower import SO101Follower
 from lerobot.robots.so101_follower.config_so101_follower import SO101FollowerConfig
 from lerobot.utils.utils import init_logging, log_say
 from lerobot.utils.visualization_utils import init_rerun, log_rerun_data
 import numpy as np
-
 from step_logger import StepLogger, read_actual_positions
 
 
@@ -101,7 +106,8 @@ class BiSO101Follower(Robot):
     @property
     def _cameras_ft(self) -> dict[str, tuple]:
         return {
-            cam: (self.config.cameras[cam].height, self.config.cameras[cam].width, 3) for cam in self.cameras
+            cam: (self.config.cameras[cam].height, self.config.cameras[cam].width, 3)
+            for cam in self.cameras
         }
 
     @cached_property
@@ -158,10 +164,14 @@ class BiSO101Follower(Robot):
 
     def send_action(self, action: dict[str, Any]) -> dict[str, Any]:
         left_action = {
-            key.removeprefix("left_"): value for key, value in action.items() if key.startswith("left_")
+            key.removeprefix("left_"): value
+            for key, value in action.items()
+            if key.startswith("left_")
         }
         right_action = {
-            key.removeprefix("right_"): value for key, value in action.items() if key.startswith("right_")
+            key.removeprefix("right_"): value
+            for key, value in action.items()
+            if key.startswith("right_")
         }
 
         sent_left = self.left_arm.send_action(left_action)
@@ -190,8 +200,10 @@ class BiSO101Adapter:
         right_arm_key: str,
         right_gripper_key: str,
         radians: bool = True,
+        rtc_options: dict[str, Any] | None = None,
     ):
         self.policy = policy_client
+        self.rtc_options = rtc_options
         self.camera_keys = list(camera_keys)
         # The full-garment checkpoint expresses state/action in radians, while the
         # LeRobot SO101 follower reports/accepts arm joints in degrees (when run
@@ -299,7 +311,7 @@ class BiSO101Adapter:
 
     def get_action(self, obs: Dict[str, Any]) -> List[Dict[str, float]]:
         model_input = self.obs_to_policy_inputs(obs)
-        action_chunk, _ = self.policy.get_action(model_input)
+        action_chunk, _ = self.policy.get_action(model_input, self.rtc_options)
 
         any_key = next(iter(action_chunk.keys()))
         horizon = action_chunk[any_key].shape[1]
@@ -343,6 +355,18 @@ class EvalConfig:
     # conversion at the script boundary is valid.
     radians: bool = True
 
+    rtc_overlap_steps: int = 0
+    """Enable Real-Time Chunking with this many overlapped steps. 0 disables RTC."""
+
+    rtc_frozen_steps: int = 0
+    """Number of overlapped RTC steps to keep fixed from the previous chunk."""
+
+    rtc_ramp_rate: float = 3.0
+    """Exponential ramp rate used to blend unfrozen overlapped RTC steps."""
+
+    rtc_action_horizon: int | None = None
+    """Previous chunk horizon used for RTC slicing. Defaults to the model output horizon."""
+
 
 @draccus.wrap()
 def eval(cfg: EvalConfig):
@@ -367,6 +391,16 @@ def eval(cfg: EvalConfig):
     # them from observation arrays — a cold first frame can otherwise drop a
     # camera (e.g. 'top') from the inferred set and cache that for the whole run.
     camera_keys = cfg.camera_keys or list(cfg.robot.cameras.keys())
+    rtc_options = None
+    if cfg.rtc_overlap_steps > 0:
+        rtc_options = {
+            "rtc_overlap_steps": cfg.rtc_overlap_steps,
+            "rtc_frozen_steps": cfg.rtc_frozen_steps,
+            "rtc_ramp_rate": cfg.rtc_ramp_rate,
+        }
+        if cfg.rtc_action_horizon is not None:
+            rtc_options["action_horizon"] = cfg.rtc_action_horizon
+        logging.info("RTC options: %s", rtc_options)
     policy = BiSO101Adapter(
         policy_client,
         camera_keys=camera_keys,
@@ -375,6 +409,7 @@ def eval(cfg: EvalConfig):
         right_arm_key=cfg.right_arm_key,
         right_gripper_key=cfg.right_gripper_key,
         radians=cfg.radians,
+        rtc_options=rtc_options,
     )
     log_say(
         f'Policy ready with instruction: "{cfg.lang_instruction}"',
