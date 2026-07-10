@@ -14,7 +14,7 @@
 # limitations under the License.
 
 """
-In-RAM per-step logger for real-robot policy evaluation.
+In-RAM loggers for real-robot policy evaluation.
 
 Buffers one row per executed action step in memory and writes a single CSV at
 the end of the run (or on interrupt). This keeps all file I/O out of the hot
@@ -32,12 +32,17 @@ Plus meta columns: wall_t, chunk_idx, step_idx, step_dt.
 
 All values are in the robot bus's native units, so target_sent and actual are
 directly comparable.
+
+When step logging is enabled, an additional action-chunk CSV can be written next
+to it. The chunk CSV records every predicted action in each model chunk,
+including unexecuted tail actions, so chunk overlap behavior can be analyzed
+offline.
 """
 
 import csv
 import logging
 import os
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 
 class StepLogger:
@@ -109,6 +114,79 @@ class StepLogger:
             writer.writeheader()
             writer.writerows(self.rows)
         logging.info("StepLogger: wrote %d rows to %s", len(self.rows), self.path)
+
+
+class ActionChunkLogger:
+    """Log every decoded action predicted by the policy, including unexecuted tail steps."""
+
+    def __init__(self, step_log_path: str, joint_keys: List[str]):
+        self.path = self._chunk_log_path(step_log_path)
+        self.joint_keys = list(joint_keys)
+        self.rows: List[Dict[str, float | int | bool | None]] = []
+
+        self.meta_fields = [
+            "request_wall_t",
+            "response_wall_t",
+            "policy_dt",
+            "chunk_idx",
+            "step_idx",
+            "will_execute",
+        ]
+        self.fieldnames: List[str] = list(self.meta_fields)
+        for joint in self.joint_keys:
+            self.fieldnames.append(f"{joint}.target_raw")
+
+    @staticmethod
+    def _chunk_log_path(step_log_path: str) -> str:
+        if not step_log_path:
+            return ""
+        root, ext = os.path.splitext(step_log_path)
+        if not ext:
+            ext = ".csv"
+        return f"{root}_action_chunks{ext}"
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.path)
+
+    def log_chunk(
+        self,
+        request_wall_t: float,
+        response_wall_t: float,
+        chunk_idx: int,
+        actions: List[Dict[str, float]],
+        execute_horizon: int,
+    ) -> None:
+        if not self.enabled:
+            return
+
+        for step_idx, action in enumerate(actions):
+            row: Dict[str, float | int | bool | None] = {
+                "request_wall_t": request_wall_t,
+                "response_wall_t": response_wall_t,
+                "policy_dt": response_wall_t - request_wall_t,
+                "chunk_idx": chunk_idx,
+                "step_idx": step_idx,
+                "will_execute": step_idx < execute_horizon,
+            }
+            for joint in self.joint_keys:
+                row[f"{joint}.target_raw"] = action.get(joint)
+            self.rows.append(row)
+
+    def write(self) -> None:
+        if not self.enabled:
+            return
+        if not self.rows:
+            logging.info("ActionChunkLogger: no rows buffered, nothing written.")
+            return
+
+        out_dir = os.path.dirname(os.path.abspath(self.path))
+        os.makedirs(out_dir, exist_ok=True)
+        with open(self.path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=self.fieldnames)
+            writer.writeheader()
+            writer.writerows(self.rows)
+        logging.info("ActionChunkLogger: wrote %d rows to %s", len(self.rows), self.path)
 
 
 def read_actual_positions(bus, prefix: str = "") -> Dict[str, float]:

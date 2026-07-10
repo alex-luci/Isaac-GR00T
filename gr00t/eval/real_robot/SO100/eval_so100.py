@@ -55,7 +55,7 @@ from lerobot.robots import (  # noqa: F401
 )
 from lerobot.utils.utils import init_logging, log_say
 import numpy as np
-from step_logger import StepLogger, read_actual_positions
+from step_logger import ActionChunkLogger, StepLogger, read_actual_positions
 
 
 def recursive_add_extra_dim(obs: Dict) -> Dict:
@@ -308,8 +308,10 @@ def eval(cfg: EvalConfig):
     )
 
     step_logger = StepLogger(cfg.log_csv, joint_keys=policy.robot_state_keys)
+    chunk_logger = ActionChunkLogger(cfg.log_csv, joint_keys=policy.robot_state_keys)
     if step_logger.enabled:
         logging.info("Logging per-step target/actual telemetry to %s", cfg.log_csv)
+        logging.info("Logging full predicted action chunks to %s", chunk_logger.path)
 
     # -------------------------------------------------------------------------
     # 3. Main real-time control loop
@@ -332,11 +334,19 @@ def eval(cfg: EvalConfig):
             #     "lang": cfg.lang_instruction,
             # }
 
+            policy_tic = time.time()
             actions = policy.get_action(obs)
+            policy_toc = time.time()
+            chunk_logger.log_chunk(
+                request_wall_t=policy_tic,
+                response_wall_t=policy_toc,
+                chunk_idx=chunk_idx,
+                actions=actions,
+                execute_horizon=cfg.action_horizon,
+            )
 
             for i, action_dict in enumerate(actions[: cfg.action_horizon]):
                 tic = time.time()
-                print(f"action[{i}]: {action_dict}")
                 # action_dict = {
                 #     "shoulder_pan.pos":    5.038022994995117,
                 #     "shoulder_lift.pos":  17.09104347229004,
@@ -370,6 +380,7 @@ def eval(cfg: EvalConfig):
         logging.info("Interrupted by user.")
     finally:
         step_logger.write()
+        chunk_logger.write()
         robot.disconnect()
         logging.info("Robot disconnected.")
 
