@@ -8,12 +8,14 @@ It defines a local `bi_so101_follower` robot config/type because current
 LeRobot releases include `bi_so100_follower` but not a SO101 equivalent.
 """
 
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from functools import cached_property
 import logging
 from pprint import pformat
 import time
-from typing import Any, Dict, List
+from typing import Any, Deque, Dict, List
 
 import draccus
 from gr00t.policy.server_client import PolicyClient
@@ -33,6 +35,16 @@ from lerobot.utils.utils import init_logging, log_say
 from lerobot.utils.visualization_utils import init_rerun, log_rerun_data
 import numpy as np
 from step_logger import ActionChunkLogger, StepLogger, read_actual_positions
+
+
+SO101_JOINT_ORDER = [
+    "shoulder_pan.pos",
+    "shoulder_lift.pos",
+    "elbow_flex.pos",
+    "wrist_flex.pos",
+    "wrist_roll.pos",
+    "gripper.pos",
+]
 
 
 def recursive_add_extra_dim(obs: Dict) -> Dict:
@@ -216,14 +228,7 @@ class BiSO101Adapter:
         self.right_arm_key = right_arm_key
         self.right_gripper_key = right_gripper_key
 
-        self.single_arm_joint_order = [
-            "shoulder_pan.pos",
-            "shoulder_lift.pos",
-            "elbow_flex.pos",
-            "wrist_flex.pos",
-            "wrist_roll.pos",
-            "gripper.pos",
-        ]
+        self.single_arm_joint_order = list(SO101_JOINT_ORDER)
 
         self.left_joint_keys = [f"left_{joint}" for joint in self.single_arm_joint_order]
         self.right_joint_keys = [f"right_{joint}" for joint in self.single_arm_joint_order]
@@ -367,6 +372,144 @@ class EvalConfig:
     rtc_action_horizon: int | None = None
     """Previous chunk horizon used for RTC slicing. Defaults to the model output horizon."""
 
+    async_queue_hold_steps: int = 1
+    """Number of splice steps that resend the last executed target before ramping."""
+
+    async_queue_ramp_steps: int = 3
+    """Number of splice steps blended from last executed target into the new chunk."""
+
+    async_queue_min_splice_steps: int = 2
+    """Minimum executed steps between integrating completed async predictions. Range: 2..8."""
+
+
+@dataclass
+class PredictionResult:
+    chunk_idx: int
+    request_global_step: int
+    request_wall_t: float
+    response_wall_t: float
+    actions: List[Dict[str, float]]
+
+
+@dataclass
+class QueuedAction:
+    action: Dict[str, float]
+    chunk_idx: int
+    step_idx: int
+    action_source: str = "raw"
+    held_action: bool = False
+    blend_alpha: float | None = 1.0
+
+
+class AsyncPolicyWorker:
+    """Run blocking PolicyClient calls on one background thread."""
+
+    def __init__(self, cfg: EvalConfig, camera_keys: List[str]):
+        self.cfg = cfg
+        self.camera_keys = list(camera_keys)
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy-queue")
+        self.policy: BiSO101Adapter | None = None
+
+    def _get_policy(self) -> BiSO101Adapter:
+        if self.policy is None:
+            policy_client = PolicyClient(host=self.cfg.policy_host, port=self.cfg.policy_port)
+            self.policy = BiSO101Adapter(
+                policy_client,
+                camera_keys=self.camera_keys,
+                left_arm_key=self.cfg.left_arm_key,
+                left_gripper_key=self.cfg.left_gripper_key,
+                right_arm_key=self.cfg.right_arm_key,
+                right_gripper_key=self.cfg.right_gripper_key,
+                radians=self.cfg.radians,
+                rtc_options=None,
+            )
+        return self.policy
+
+    def submit(
+        self,
+        obs: Dict[str, Any],
+        chunk_idx: int,
+        request_global_step: int,
+    ) -> Future[PredictionResult]:
+        return self.executor.submit(self._predict, obs, chunk_idx, request_global_step)
+
+    def _predict(
+        self,
+        obs: Dict[str, Any],
+        chunk_idx: int,
+        request_global_step: int,
+    ) -> PredictionResult:
+        request_wall_t = time.time()
+        actions = self._get_policy().get_action(obs)
+        response_wall_t = time.time()
+        return PredictionResult(
+            chunk_idx=chunk_idx,
+            request_global_step=request_global_step,
+            request_wall_t=request_wall_t,
+            response_wall_t=response_wall_t,
+            actions=actions,
+        )
+
+    def shutdown(self) -> None:
+        self.executor.shutdown(wait=False, cancel_futures=True)
+
+
+def blend_actions(
+    previous_action: Dict[str, float],
+    next_action: Dict[str, float],
+    alpha: float,
+) -> Dict[str, float]:
+    blended: Dict[str, float] = {}
+    for key, next_value in next_action.items():
+        previous_value = previous_action.get(key, next_value)
+        blended[key] = (1.0 - alpha) * previous_value + alpha * next_value
+    return blended
+
+
+def build_queued_suffix(
+    result: PredictionResult,
+    skip_steps: int,
+    last_executed_action: Dict[str, float] | None,
+    hold_steps: int,
+    ramp_steps: int,
+) -> List[QueuedAction]:
+    suffix: List[QueuedAction] = []
+    for suffix_idx, raw_action in enumerate(result.actions[skip_steps:]):
+        step_idx = skip_steps + suffix_idx
+        if last_executed_action is None:
+            suffix.append(QueuedAction(raw_action, result.chunk_idx, step_idx))
+            continue
+
+        if suffix_idx < hold_steps:
+            suffix.append(
+                QueuedAction(
+                    dict(last_executed_action),
+                    result.chunk_idx,
+                    step_idx,
+                    action_source="stitch_hold",
+                    held_action=True,
+                    blend_alpha=0.0,
+                )
+            )
+            continue
+
+        ramp_idx = suffix_idx - hold_steps
+        if ramp_steps > 0 and ramp_idx < ramp_steps:
+            alpha = (ramp_idx + 1) / ramp_steps
+            suffix.append(
+                QueuedAction(
+                    blend_actions(last_executed_action, raw_action, alpha),
+                    result.chunk_idx,
+                    step_idx,
+                    action_source="stitch_ramp",
+                    blend_alpha=alpha,
+                )
+            )
+            continue
+
+        suffix.append(QueuedAction(raw_action, result.chunk_idx, step_idx))
+    return suffix
+
 
 @draccus.wrap()
 def eval(cfg: EvalConfig):
@@ -386,100 +529,256 @@ def eval(cfg: EvalConfig):
     robot.connect()
     log_say("Initializing bimanual SO101 robot", cfg.play_sounds, blocking=True)
 
-    policy_client = PolicyClient(host=cfg.policy_host, port=cfg.policy_port)
+    if cfg.control_hz <= 0:
+        raise ValueError(f"--control_hz must be positive; got {cfg.control_hz}.")
+    if cfg.async_queue_hold_steps < 0:
+        raise ValueError(
+            f"--async_queue_hold_steps must be non-negative; got {cfg.async_queue_hold_steps}."
+        )
+    if cfg.async_queue_ramp_steps < 0:
+        raise ValueError(
+            f"--async_queue_ramp_steps must be non-negative; got {cfg.async_queue_ramp_steps}."
+        )
+    if not 2 <= cfg.async_queue_min_splice_steps <= 8:
+        raise ValueError(
+            "--async_queue_min_splice_steps must be between 2 and 8; "
+            f"got {cfg.async_queue_min_splice_steps}."
+        )
+    if cfg.rtc_overlap_steps > 0:
+        raise ValueError(
+            "This async queue experiment disables eval-side RTC. Run with "
+            "--rtc_overlap_steps=0 and start the policy server without RTC flags."
+        )
+
     # Prefer the robot's configured camera names (deterministic) over inferring
     # them from observation arrays — a cold first frame can otherwise drop a
     # camera (e.g. 'top') from the inferred set and cache that for the whole run.
     camera_keys = cfg.camera_keys or list(cfg.robot.cameras.keys())
-    rtc_options = None
-    if cfg.rtc_overlap_steps > 0:
-        rtc_options = {
-            "rtc_overlap_steps": cfg.rtc_overlap_steps,
-            "rtc_frozen_steps": cfg.rtc_frozen_steps,
-            "rtc_ramp_rate": cfg.rtc_ramp_rate,
-        }
-        if cfg.rtc_action_horizon is not None:
-            rtc_options["action_horizon"] = cfg.rtc_action_horizon
-        logging.info("RTC options: %s", rtc_options)
-    policy = BiSO101Adapter(
-        policy_client,
-        camera_keys=camera_keys,
-        left_arm_key=cfg.left_arm_key,
-        left_gripper_key=cfg.left_gripper_key,
-        right_arm_key=cfg.right_arm_key,
-        right_gripper_key=cfg.right_gripper_key,
-        radians=cfg.radians,
-        rtc_options=rtc_options,
+    joint_keys = [f"left_{joint}" for joint in SO101_JOINT_ORDER] + [
+        f"right_{joint}" for joint in SO101_JOINT_ORDER
+    ]
+    logging.info("Using camera keys: %s", camera_keys)
+    logging.info(
+        "Async inference queue enabled: hold_steps=%d, ramp_steps=%d, min_splice_steps=%d. "
+        "Server-side RTC must also be disabled for this experiment.",
+        cfg.async_queue_hold_steps,
+        cfg.async_queue_ramp_steps,
+        cfg.async_queue_min_splice_steps,
     )
+    if cfg.action_horizon:
+        logging.info(
+            "--action_horizon=%s is accepted for CLI compatibility but ignored by the async "
+            "queue; the full predicted model horizon is queued.",
+            cfg.action_horizon,
+        )
+
+    policy_worker = AsyncPolicyWorker(cfg, camera_keys)
     log_say(
         f'Policy ready with instruction: "{cfg.lang_instruction}"',
         cfg.play_sounds,
         blocking=True,
     )
 
-    step_logger = StepLogger(
-        cfg.log_csv, joint_keys=policy.left_joint_keys + policy.right_joint_keys
-    )
-    chunk_logger = ActionChunkLogger(
-        cfg.log_csv, joint_keys=policy.left_joint_keys + policy.right_joint_keys
-    )
+    step_logger = StepLogger(cfg.log_csv, joint_keys=joint_keys)
+    chunk_logger = ActionChunkLogger(cfg.log_csv, joint_keys=joint_keys)
     if step_logger.enabled:
         logging.info("Logging per-step target/actual telemetry to %s", cfg.log_csv)
         logging.info("Logging full predicted action chunks to %s", chunk_logger.path)
 
     start_t = time.time()
-    chunk_idx = 0
+    global_step = 0
+    next_chunk_idx = 0
     step_period = 1.0 / cfg.control_hz
+    pending_future: Future[PredictionResult] | None = None
+    completed_result: PredictionResult | None = None
+    action_queue: Deque[QueuedAction] = deque()
+    last_executed_action: Dict[str, float] | None = None
+    last_policy_obs: Dict[str, Any] | None = None
+    last_splice_global_step: int | None = None
+    underrun_steps = 0
+    underrun_warning_period = max(1, int(cfg.control_hz))
+
+    def capture_policy_observation() -> Dict[str, Any]:
+        obs = robot.get_observation()
+        obs["lang"] = cfg.lang_instruction
+        return obs
+
+    def submit_prediction() -> None:
+        nonlocal last_policy_obs, next_chunk_idx, pending_future
+        if pending_future is not None:
+            raise RuntimeError("Cannot submit a new prediction while one is already pending.")
+
+        obs = capture_policy_observation()
+        last_policy_obs = obs
+        pending_future = policy_worker.submit(obs, next_chunk_idx, global_step)
+        logging.info(
+            "Submitted policy chunk %d at global_step=%d queue_depth=%d",
+            next_chunk_idx,
+            global_step,
+            len(action_queue),
+        )
+        next_chunk_idx += 1
+
+    def can_integrate_prediction(result: PredictionResult) -> bool:
+        if last_splice_global_step is None:
+            return True
+        if len(action_queue) == 0:
+            return True
+        return (global_step - last_splice_global_step) >= cfg.async_queue_min_splice_steps
+
+    def integrate_prediction(result: PredictionResult) -> None:
+        nonlocal action_queue, last_splice_global_step
+        skipped_prefix_steps = min(
+            max(global_step - result.request_global_step, 0),
+            len(result.actions),
+        )
+        queued_suffix = build_queued_suffix(
+            result=result,
+            skip_steps=skipped_prefix_steps,
+            last_executed_action=last_executed_action,
+            hold_steps=cfg.async_queue_hold_steps,
+            ramp_steps=cfg.async_queue_ramp_steps,
+        )
+        old_queue_depth = len(action_queue)
+        action_queue.clear()
+        action_queue.extend(queued_suffix)
+        chunk_logger.log_chunk(
+            request_wall_t=result.request_wall_t,
+            response_wall_t=result.response_wall_t,
+            chunk_idx=result.chunk_idx,
+            actions=result.actions,
+            execute_horizon=None,
+            request_global_step=result.request_global_step,
+            response_global_step=global_step,
+            skipped_prefix_steps=skipped_prefix_steps,
+            inserted_suffix_steps=len(queued_suffix),
+            min_splice_steps=cfg.async_queue_min_splice_steps,
+            chunk_status="integrated",
+        )
+        last_splice_global_step = global_step
+        logging.info(
+            "Integrated chunk %d: policy_dt=%.1fms request_step=%d response_step=%d "
+            "skipped=%d inserted=%d queue_depth=%d->%d min_splice_steps=%d",
+            result.chunk_idx,
+            1e3 * (result.response_wall_t - result.request_wall_t),
+            result.request_global_step,
+            global_step,
+            skipped_prefix_steps,
+            len(queued_suffix),
+            old_queue_depth,
+            len(action_queue),
+            cfg.async_queue_min_splice_steps,
+        )
+
+    def log_discarded_prediction(result: PredictionResult) -> None:
+        skipped_prefix_steps = min(
+            max(global_step - result.request_global_step, 0),
+            len(result.actions),
+        )
+        chunk_logger.log_chunk(
+            request_wall_t=result.request_wall_t,
+            response_wall_t=result.response_wall_t,
+            chunk_idx=result.chunk_idx,
+            actions=result.actions,
+            execute_horizon=None,
+            request_global_step=result.request_global_step,
+            response_global_step=global_step,
+            skipped_prefix_steps=skipped_prefix_steps,
+            inserted_suffix_steps=0,
+            min_splice_steps=cfg.async_queue_min_splice_steps,
+            chunk_status="discarded",
+        )
+
     logging.info("Control loop rate: %.1f Hz (%.1f ms/step)", cfg.control_hz, 1e3 * step_period)
     try:
+        submit_prediction()
+        logging.info("Waiting for initial policy chunk before starting robot motion.")
+        first_result = pending_future.result()
+        pending_future = None
+        integrate_prediction(first_result)
+        submit_prediction()
+
         while True:
             if cfg.timeout > 0 and (time.time() - start_t) >= cfg.timeout:
                 logging.info("Timeout reached (%ss). Exiting eval loop.", cfg.timeout)
                 break
 
-            obs = robot.get_observation()
-            obs["lang"] = cfg.lang_instruction
+            tic = time.time()
+            if pending_future is not None and pending_future.done():
+                result = pending_future.result()
+                pending_future = None
+                if completed_result is not None:
+                    log_discarded_prediction(completed_result)
+                completed_result = result
 
-            policy_tic = time.time()
-            actions = policy.get_action(obs)
-            policy_toc = time.time()
-            chunk_logger.log_chunk(
-                request_wall_t=policy_tic,
-                response_wall_t=policy_toc,
-                chunk_idx=chunk_idx,
-                actions=actions,
-                execute_horizon=cfg.action_horizon,
-            )
-            for i, action_dict in enumerate(actions[: cfg.action_horizon]):
-                tic = time.time()
-                if cfg.display_data:
-                    log_rerun_data(observation=obs, action=action_dict)
-                # send_action returns the goal actually sent (post max_relative_target clip).
-                sent = robot.send_action(action_dict)
-                toc = time.time()
-                if toc - tic < step_period:
-                    time.sleep(step_period - (toc - tic))
+            if completed_result is not None and can_integrate_prediction(completed_result):
+                integrate_prediction(completed_result)
+                completed_result = None
 
-                # +1 read/step (per arm): sample where the joints actually got to
-                # after the command's dwell, so target vs actual is captured at
-                # step rate.
-                if step_logger.enabled:
-                    actual = read_actual_positions(robot.left_arm.bus, prefix="left_")
-                    actual.update(read_actual_positions(robot.right_arm.bus, prefix="right_"))
-                    step_logger.log_step(
-                        wall_t=time.time(),
-                        chunk_idx=chunk_idx,
-                        step_idx=i,
-                        step_dt=time.time() - tic,
-                        target_raw=action_dict,
-                        target_sent=sent,
-                        actual=actual,
+            if pending_future is None:
+                submit_prediction()
+
+            if action_queue:
+                queued_action = action_queue.popleft()
+            elif last_executed_action is not None:
+                underrun_steps += 1
+                if underrun_steps == 1 or underrun_steps % underrun_warning_period == 0:
+                    logging.warning(
+                        "Async action queue underrun at global_step=%d; holding last action.",
+                        global_step,
                     )
+                queued_action = QueuedAction(
+                    dict(last_executed_action),
+                    chunk_idx=-1,
+                    step_idx=-1,
+                    action_source="underrun_hold",
+                    held_action=True,
+                    blend_alpha=0.0,
+                )
+            else:
+                logging.warning("Action queue empty before first action; waiting for policy.")
+                if pending_future is None:
+                    submit_prediction()
+                result = pending_future.result()
+                pending_future = None
+                integrate_prediction(result)
+                continue
 
-            chunk_idx += 1
+            if cfg.display_data and last_policy_obs is not None:
+                log_rerun_data(observation=last_policy_obs, action=queued_action.action)
+
+            # send_action returns the goal actually sent (post max_relative_target clip).
+            sent = robot.send_action(queued_action.action)
+            toc = time.time()
+            if toc - tic < step_period:
+                time.sleep(step_period - (toc - tic))
+
+            # +1 read/step (per arm): sample where the joints actually got to
+            # after the command's dwell, so target vs actual is captured at step rate.
+            if step_logger.enabled:
+                actual = read_actual_positions(robot.left_arm.bus, prefix="left_")
+                actual.update(read_actual_positions(robot.right_arm.bus, prefix="right_"))
+                step_logger.log_step(
+                    wall_t=time.time(),
+                    chunk_idx=queued_action.chunk_idx,
+                    step_idx=queued_action.step_idx,
+                    step_dt=time.time() - tic,
+                    target_raw=queued_action.action,
+                    target_sent=sent,
+                    actual=actual,
+                    global_step=global_step,
+                    queue_depth=len(action_queue),
+                    action_source=queued_action.action_source,
+                    held_action=queued_action.held_action,
+                    blend_alpha=queued_action.blend_alpha,
+                )
+
+            last_executed_action = dict(queued_action.action)
+            global_step += 1
     except KeyboardInterrupt:
         logging.info("Interrupted by user.")
     finally:
+        policy_worker.shutdown()
         step_logger.write()
         chunk_logger.write()
         robot.disconnect()

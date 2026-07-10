@@ -42,7 +42,7 @@ offline.
 import csv
 import logging
 import os
-from typing import Dict, List
+from typing import Any, Dict, List
 
 
 class StepLogger:
@@ -55,9 +55,19 @@ class StepLogger:
         """
         self.path = path
         self.joint_keys = list(joint_keys)
-        self.rows: List[Dict[str, float]] = []
+        self.rows: List[Dict[str, Any]] = []
 
-        self.meta_fields = ["wall_t", "chunk_idx", "step_idx", "step_dt"]
+        self.meta_fields = [
+            "wall_t",
+            "chunk_idx",
+            "step_idx",
+            "step_dt",
+            "global_step",
+            "queue_depth",
+            "action_source",
+            "held_action",
+            "blend_alpha",
+        ]
         self.fieldnames: List[str] = list(self.meta_fields)
         for j in self.joint_keys:
             self.fieldnames += [
@@ -80,15 +90,25 @@ class StepLogger:
         target_raw: Dict[str, float],
         target_sent: Dict[str, float],
         actual: Dict[str, float],
+        global_step: int | None = None,
+        queue_depth: int | None = None,
+        action_source: str = "",
+        held_action: bool = False,
+        blend_alpha: float | None = None,
     ) -> None:
         if not self.enabled:
             return
 
-        row: Dict[str, float] = {
+        row: Dict[str, Any] = {
             "wall_t": wall_t,
             "chunk_idx": chunk_idx,
             "step_idx": step_idx,
             "step_dt": step_dt,
+            "global_step": global_step,
+            "queue_depth": queue_depth,
+            "action_source": action_source,
+            "held_action": held_action,
+            "blend_alpha": blend_alpha,
         }
         for j in self.joint_keys:
             tr = target_raw.get(j)
@@ -122,7 +142,7 @@ class ActionChunkLogger:
     def __init__(self, step_log_path: str, joint_keys: List[str]):
         self.path = self._chunk_log_path(step_log_path)
         self.joint_keys = list(joint_keys)
-        self.rows: List[Dict[str, float | int | bool | None]] = []
+        self.rows: List[Dict[str, Any]] = []
 
         self.meta_fields = [
             "request_wall_t",
@@ -131,6 +151,12 @@ class ActionChunkLogger:
             "chunk_idx",
             "step_idx",
             "will_execute",
+            "request_global_step",
+            "response_global_step",
+            "skipped_prefix_steps",
+            "inserted_suffix_steps",
+            "min_splice_steps",
+            "chunk_status",
         ]
         self.fieldnames: List[str] = list(self.meta_fields)
         for joint in self.joint_keys:
@@ -155,19 +181,41 @@ class ActionChunkLogger:
         response_wall_t: float,
         chunk_idx: int,
         actions: List[Dict[str, float]],
-        execute_horizon: int,
+        execute_horizon: int | None = None,
+        request_global_step: int | None = None,
+        response_global_step: int | None = None,
+        skipped_prefix_steps: int = 0,
+        inserted_suffix_steps: int | None = None,
+        min_splice_steps: int | None = None,
+        chunk_status: str = "integrated",
     ) -> None:
         if not self.enabled:
             return
 
+        if inserted_suffix_steps is None:
+            inserted_suffix_steps = max(0, len(actions) - skipped_prefix_steps)
+
         for step_idx, action in enumerate(actions):
-            row: Dict[str, float | int | bool | None] = {
+            if execute_horizon is None:
+                will_execute = (
+                    skipped_prefix_steps <= step_idx < skipped_prefix_steps + inserted_suffix_steps
+                )
+            else:
+                will_execute = step_idx < execute_horizon
+
+            row: Dict[str, Any] = {
                 "request_wall_t": request_wall_t,
                 "response_wall_t": response_wall_t,
                 "policy_dt": response_wall_t - request_wall_t,
                 "chunk_idx": chunk_idx,
                 "step_idx": step_idx,
-                "will_execute": step_idx < execute_horizon,
+                "will_execute": will_execute,
+                "request_global_step": request_global_step,
+                "response_global_step": response_global_step,
+                "skipped_prefix_steps": skipped_prefix_steps,
+                "inserted_suffix_steps": inserted_suffix_steps,
+                "min_splice_steps": min_splice_steps,
+                "chunk_status": chunk_status,
             }
             for joint in self.joint_keys:
                 row[f"{joint}.target_raw"] = action.get(joint)
